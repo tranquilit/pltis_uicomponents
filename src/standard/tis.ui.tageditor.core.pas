@@ -885,15 +885,17 @@ begin
     WM_COPY:
       Clipboard.AsText := fTags.DelimitedText;
     LM_CLEAR:
-      fTags.Clear;
+      if not fReadOnly then
+        fTags.Clear;
     WM_CUT:
       begin
         Clipboard.AsText := fTags.DelimitedText;
-        fTags.DeleteAll;
+        if not fReadOnly then
+          fTags.DeleteAll;
       end;
     WM_PASTE:
       begin
-        if Clipboard.HasFormat(CF_TEXT) then
+        if (not fReadOnly) and Clipboard.HasFormat(CF_TEXT) then
           fTags.DelimitedText := Clipboard.AsText;
       end;
     WM_SIZE:
@@ -1203,7 +1205,7 @@ begin
         exit;
       end;
   end;
-  if (key <> #27) and (key <> #9) then
+  if (key <> #27) and (key <> #9) and (not fReadOnly) then
   begin
     ShowComboBox;
     fComboBox.Perform(WM_CHAR, ord(Key), 0);
@@ -1306,7 +1308,8 @@ begin
   inherited;
   Inc(Y, fScrollInfo.nPos);
   if IsKeyDown(VK_LBUTTON) and InRange(TTagIndex(fMouseDownClickInfo),
-    TAG_LOW, TAG_HIGH) and (ioAllowDragging in fTagInput.Options) and (fTags.Count > 0) then
+    TAG_LOW, TAG_HIGH) and (ioAllowDragging in fTagInput.Options) and (fTags.Count > 0) and
+    (not fReadOnly) then
   begin
     fDragging := True;
     Screen.Cursor := crDrag;
@@ -1382,7 +1385,7 @@ begin
                 fOnTagClick(Self, fTags.Items[i]);
             PART_REMOVE_BUTTON:
               begin
-                if not (ioShowDeleteButton in fTagInput.Options) then
+                if fReadOnly or not (ioShowDeleteButton in fTagInput.Options) then
                   exit;
                 DeleteTag(i);
                 Paint;
@@ -1390,6 +1393,7 @@ begin
           end;
         end;
       mbRight:
+        if not fReadOnly then // the only item is for deleting the tag
         begin
           fPopupMenu.Items[0].Tag := i;
           vScreenPoint := ClientToScreen(Point(X, Y));
@@ -1680,6 +1684,8 @@ begin
   begin
     fReadOnly := Value;
     fComboBox.ReadOnly := Value;
+    if Value and fComboBox.Visible then
+      HideComboBox; // it was editing
   end;
   fSavedReadOnly := fReadOnly;
 end;
@@ -1770,6 +1776,8 @@ end;
 
 procedure TTisTagEditor.ShowComboBox;
 begin
+  if fReadOnly then
+    exit;
   fComboBox.Left := fEditPos.X;
   fComboBox.Top := fEditPos.Y;
   fComboBox.Width := ClientWidth - fComboBox.Left - fSpacing;

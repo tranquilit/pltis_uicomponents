@@ -1132,6 +1132,8 @@ type
     function AddRows(aData: PDocVariantData; aAllowDuplicates: Boolean = True; aCreateColumns: Boolean = True): TIntegerDynArray;
     /// delete a list of rows that match aRows
     // - it will not call OnBeforeDeleteRows event by design - use DeleteSelectedRows instead
+    // - it deletes just one row of the grid for each item in aRows: if there are identical rows,
+    // the selected ones will be deleted first
     procedure DeleteRows(aRows: PDocVariantData);
     /// delete selected rows
     // - if OnBeforeDeleteRows was not assigned, it will ask user to confirm
@@ -4540,7 +4542,7 @@ begin
     _AddItem(rsGridCopy, ShortCut(Ord('C'), [ssCtrl]), @DoCopyToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopyToClipboardImageIndex);
   if pmoShowCopyCell in fPopupMenuOptions then
     _AddItem(rsGridCopyCell, ShortCut(Ord('C'), [ssCtrl,ssShift]), @DoCopyCellToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopyCellToClipboardImageIndex);
-  if pmoShowClearCell in fPopupMenuOptions then
+  if (pmoShowClearCell in fPopupMenuOptions) and (not (toReadOnly in TreeOptions.MiscOptions)) then
     _AddItem(rsGridClearCell, ShortCut(VK_DELETE, [ssCtrl,ssShift]), @DoClearCell, not fData.IsVoid, FPopupMenuImageOptions.ClearCellImageIndex);
   if (pmoShowCopySpecial in fPopupMenuOptions) and (not fNodeOptions.ShowChildren) then
     _AddItem(rsGridCopySpecial, ShortCut(Ord('S'), [ssCtrl,ssShift]), @DoCopySpecialToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopySpecialToClipboardImageIndex);
@@ -4968,7 +4970,8 @@ var
 begin
   if Assigned(FocusedNode) then
   begin
-    if not Assigned(FocusedColumnObject) or FocusedColumnObject.ReadOnly then
+    if (toReadOnly in TreeOptions.MiscOptions) or
+      not Assigned(FocusedColumnObject) or FocusedColumnObject.ReadOnly then
       exit;
     vNewValue := NULL;
     vFreedNodes := fFreedNodes;
@@ -6192,12 +6195,61 @@ procedure TTisGrid.DeleteRows(aRows: PDocVariantData);
 var
   vNewData, vRows: TDocVariantData;
   vObj, vTarget: PDocVariantData;
-  v1: Integer;
+  vNode: PVirtualNode;
+  vSelected: array of Integer; // positions of the selected rows in fData
+  vDeleted: array of Boolean;  // rows of fData that should be deleted
+  v1, vCount: Integer;
+
+  /// mark the row for deletion, if it is equal to aRow and was not marked yet
+  function _Mark(aIndex: Integer; aRow: PDocVariantData): Boolean;
+  begin
+    result := (aIndex >= 0) and (aIndex < Length(vDeleted)) and not vDeleted[aIndex] and
+      _Safe(fData.Values[aIndex])^.Equals(aRow^);
+    if result then
+      vDeleted[aIndex] := True;
+  end;
+
+  function _MarkOne(aRow: PDocVariantData): Boolean;
+  var
+    v2: Integer;
+  begin
+    result := True;
+    // identical rows can only be distinguished by their positions, so try the selected ones first
+    for v2 := 0 to high(vSelected) do
+      if _Mark(vSelected[v2], aRow) then
+        exit;
+    for v2 := 0 to high(vDeleted) do
+      if _Mark(v2, aRow) then
+        exit;
+    result := False;
+  end;
+
 begin
   if (aRows = nil) or aRows^.IsVoid then
     exit;
   // use a local copy, as aRows could point to some value inside fData
   vRows.InitCopy(Variant(aRows^), aRows^.Options);
+
+  vSelected := nil;
+  SetLength(vSelected, SelectedCount);
+  vCount := 0;
+  vNode := GetFirstSelected;
+  while (vNode <> nil) and (vCount < Length(vSelected)) do
+  begin
+    vSelected[vCount] := fNodeAdapter.GetData(vNode)^.RowIndex - 1; // -1 if it is not a row
+    inc(vCount);
+    vNode := GetNextSelected(vNode, True);
+  end;
+  SetLength(vSelected, vCount);
+
+  vDeleted := nil;
+  SetLength(vDeleted, fData.Count);
+  vCount := 0;
+  for vObj in vRows.Objects do
+    if _MarkOne(vObj) then
+      inc(vCount);
+  if vCount = 0 then
+    exit;
 
   if Assigned(fKeyFieldsList) then
   begin
@@ -6207,21 +6259,16 @@ begin
   end
   else
     vTarget := @fData;
-
-  for vObj in vRows.Objects do
-  begin
-    // remove from Data
-    for v1 := vTarget^.Count - 1 downto 0 do
-      if _Safe(vTarget^.Values[v1])^.Equals(vObj^) then
-        vTarget^.Delete(v1);
-    if vTarget = @fData then
-      LoadData
-    else
-      LoadData(@vNewData);
-    // go to the last (new) row, if user has deleted latest ones
-    if FocusedRow = nil then
-      FocusedRow := GetNodeAsPDocVariantData(GetLast);
-  end;
+  for v1 := high(vDeleted) downto 0 do
+    if vDeleted[v1] then
+      vTarget^.Delete(v1);
+  if vTarget = @fData then
+    LoadData
+  else
+    LoadData(@vNewData);
+  // go to the last (new) row, if user has deleted latest ones
+  if FocusedRow = nil then
+    FocusedRow := GetNodeAsPDocVariantData(GetLast);
 end;
 
 procedure TTisGrid.DeleteSelectedRows;
