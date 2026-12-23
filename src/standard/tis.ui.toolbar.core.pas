@@ -174,6 +174,7 @@ type
     fDesigntimeSessionValues: string;
     fRuntimeSessionValues: string;
     fSessionVersion: Integer;
+    fRestoringSession: Boolean; // TRUE while RestoreSession is running
     fOnBeforeSessionValuesChange: TOnBeforeSessionValuesChange;
     fOnAfterSessionValuesChange: TOnAfterSessionValuesChange;
     fOnBeforeShowEditor: TOnBeforeShowEditor;
@@ -279,6 +280,15 @@ implementation
 uses
   tis.ui.toolbar.editor;
 
+/// returns the owner name, or an empty string if the component has no owner
+function GetOwnerName(aComponent: TComponent): string;
+begin
+  if Assigned(aComponent.Owner) then
+    result := aComponent.Owner.Name
+  else
+    result := '';
+end;
+
 { TTisActionsItem }
 
 procedure TTisActionsItem.SetHiddenCategories(aValue: TStrings);
@@ -326,7 +336,7 @@ begin
   if aSource is TTisActionsItem then
     with aSource as TTisActionsItem do
     begin
-      self.List.Assign(List);
+      self.List := List; // same reference, as the list belongs to another component
       self.HiddenCategories.Assign(HiddenCategories);
     end
   else
@@ -368,7 +378,7 @@ begin
     vActions := Items[v1].List;
     if vActions = nil then
       continue;
-    if (vActions.Owner.Name = aOwnerName) and (vActions.Name = aListName) then
+    if (GetOwnerName(vActions) = aOwnerName) and (vActions.Name = aListName) then
     begin
       result := vActions.ActionByName(aActionName) as TAction;
       exit;
@@ -424,8 +434,9 @@ begin
   if aSource is TTisPopupMenusItem then
     with aSource as TTisPopupMenusItem do
     begin
-      self.Action.Assign(Action);
-      self.PopupMenu.Assign(PopupMenu);
+      // same references, as they belong to another component
+      self.Action := Action;
+      self.PopupMenu := PopupMenu;
     end
   else
     inherited Assign(aSource);
@@ -462,7 +473,7 @@ begin
     vPopup := Items[v1].PopupMenu;
     if vPopup = nil then
       Continue;
-    if (vPopup.Owner.Name = aOwnerName) and (vPopup.Name = aPopuMenuName) then
+    if (GetOwnerName(vPopup) = aOwnerName) and (vPopup.Name = aPopuMenuName) then
     begin
       result := vPopup;
       exit;
@@ -569,7 +580,7 @@ begin
       if Assigned(vPopup) then
       begin
         vObj.popup := _ObjFast([
-          'owner', vPopup.Owner.Name,
+          'owner', GetOwnerName(vPopup),
           'name', vPopup.Name
         ]);
       end;
@@ -630,7 +641,10 @@ var
       vStyle := TToolButtonStyle(vSessionButton^.I['style']);
       vLeft := vSessionButton^.I['left'];
       vName := vSessionButton^.S['name'];
-      vComponent := Owner.FindComponent(vName);
+      if Assigned(Owner) then
+        vComponent := Owner.FindComponent(vName)
+      else
+        vComponent := nil;
       if Assigned(vComponent) and (vComponent is TToolButton) then
       begin
         with vComponent as TToolButton do
@@ -679,16 +693,19 @@ var
 begin
   if (csDesigning in ComponentState) then
     exit;
+  // use default values, if aValue is invalid
+  if not vSessionDoc.InitJson(StringToUtf8(aValue), JSON_FAST_FLOAT) and
+    not vSessionDoc.InitJson(StringToUtf8(fDesigntimeSessionValues), JSON_FAST_FLOAT) then
+    exit; // there is nothing to restore, so keep the current buttons
+  // if it was not loaded from a resource, the current buttons will be the default ones
+  if fDesigntimeSessionValues = '' then
+    fDesigntimeSessionValues := SessionValues;
   RemoveButtons;
   try
-    if not vSessionDoc.InitJson(StringToUtf8(aValue), JSON_FAST_FLOAT) then
-    begin
-      // use default values, if aValue is invalid
-      vSessionDoc.InitJson(StringToUtf8(fDesigntimeSessionValues), JSON_FAST_FLOAT);
-    end;
     // if user session version is greater than design-time version, do nothing,
     // it means it was customized
-    if vSessionDoc.I['version'] < fSessionVersion then
+    // - default values are always accepted, otherwise it would restore them endlessly
+    if (not fRestoringSession) and (vSessionDoc.I['version'] < fSessionVersion) then
     begin
       // fire an event that allow developer to fix something that could be missing
       // in user machine, as some Action, Popups, etc in the collections
@@ -705,6 +722,8 @@ begin
       _SetupButtons;
     fRuntimeSessionValues := SessionValues;
   except
+    if fRestoringSession then
+      raise; // default values are not valid either
     RestoreSession;
   end;
 end;
@@ -888,7 +907,14 @@ end;
 
 procedure TTisToolBar.RestoreSession;
 begin
-  SessionValues := fDesigntimeSessionValues;
+  if fRestoringSession then
+    exit;
+  fRestoringSession := True;
+  try
+    SessionValues := fDesigntimeSessionValues;
+  finally
+    fRestoringSession := False;
+  end;
 end;
 
 procedure TTisToolBar.ResetSession;

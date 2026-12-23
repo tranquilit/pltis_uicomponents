@@ -55,6 +55,10 @@ type
     function Add(const aKind: TClipboardKind; var aBuffer; aSize: Integer): Boolean; overload;
     /// add info to the clipboard
     function Add(const aKind: TClipboardKind; aSource: TStream): Boolean; overload;
+    /// add a text to the clipboard
+    // - aText can be empty
+    // - the ending #0 will be included only if aKind is cbkText
+    function AddText(const aKind: TClipboardKind; const aText: RawByteString): Boolean;
     /// close for adding
     procedure Close;
     /// returns the buffer as string
@@ -135,6 +139,12 @@ end;
 function TClipboardAdapter.Add(const aKind: TClipboardKind; aSource: TStream): Boolean;
 begin
   result := Clipboard.AddFormat(ToFormat(aKind), aSource);
+end;
+
+function TClipboardAdapter.AddText(const aKind: TClipboardKind; const aText: RawByteString): Boolean;
+begin
+  // PAnsiChar() never returns nil, so there is always (at least) an ending #0 to read
+  result := Add(aKind, PAnsiChar(aText)^, Length(aText) + ord(aKind = cbkText));
 end;
 
 procedure TClipboardAdapter.Close;

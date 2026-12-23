@@ -94,6 +94,7 @@ type
   protected
     // ------------------------------- inherited methods ----------------------------
     procedure Loaded; override;
+    procedure Notification(aComponent: TComponent; aOperation: TOperation); override;
     procedure SetParent(aNewParent: TWinControl); override;
     procedure SetSorted(aValue: boolean); override;
     procedure SetItemIndex(const aValue: integer); override;
@@ -212,8 +213,18 @@ begin
     Exit;
 
   fImageList := aValue;
-  fButtons.Images := fImageList;
+  if Assigned(fImageList) then
+    fImageList.FreeNotification(self);
+  if Assigned(fButtons) then
+    fButtons.Images := fImageList;
   Self.Invalidate;
+end;
+
+procedure TTisSearchEdit.Notification(aComponent: TComponent; aOperation: TOperation);
+begin
+  inherited Notification(aComponent, aOperation);
+  if (aOperation = opRemove) and (aComponent = fImageList) then
+    Images := nil;
 end;
 
 procedure TTisSearchEdit.SetDefault;
@@ -484,7 +495,7 @@ end;
 destructor TTisSearchEdit.Destroy;
 begin
   fTimer.Free;
-  fButtons.Free;
+  FreeAndNil(fButtons);
   inherited Destroy;
 end;
 

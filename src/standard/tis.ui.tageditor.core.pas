@@ -291,6 +291,8 @@ type
     procedure HideComboBox;
     procedure ShowComboBox;
     procedure FixPosAndScrollWindow;
+    /// tags could have been added or deleted since the last Paint
+    procedure CheckMetrics;
     procedure UpdateMetrics;
     procedure UpdateScrollBars;
   protected const
@@ -573,11 +575,16 @@ begin
 end;
 
 constructor TTagItem.Create(aCollection: TCollection);
+var
+  vEditor: TTisTagEditor;
 begin
   inherited Create(aCollection);
-  fCanDelete := ioShowDeleteButton in GetTagEditor.TagInput.Options;
-  fBgColor := GetTagEditor.fTagBgColor;
-  fTextColor := GetTagEditor.fTagTextColor;
+  vEditor := GetTagEditor;
+  if not Assigned(vEditor) then
+    exit;
+  fCanDelete := ioShowDeleteButton in vEditor.TagInput.Options;
+  fBgColor := vEditor.fTagBgColor;
+  fTextColor := vEditor.fTagTextColor;
 end;
 
 procedure TTagItem.Assign(aSource: TPersistent);
@@ -828,12 +835,19 @@ end;
 
 destructor TTisTagEditor.Destroy;
 begin
+  // the combo box could be focused: its events must not use what will be released below
+  fComboBox.OnEnter := nil;
+  fComboBox.OnExit := nil;
+  fComboBox.OnKeyPress := nil;
+  fComboBox.OnEditingDone := nil;
+  fComboBox.OnCloseUp := nil;
+  fComboBox.OnDropDown := nil;
+  FreeAndNil(fComboBox);
   fTagComboBox.Free;
   fTagInput.Free;
   fTags.Free;
   fTags := nil;
   fPopupMenu.Free;
-  fComboBox.Free;
   inherited Destroy;
 end;
 
@@ -1204,6 +1218,7 @@ begin
   if (X >= fEditPos.X) and (Y >= fEditPos.Y) then
     exit(EDITOR);
 
+  CheckMetrics;
   for i := 0 to fTags.Count - 1 do
     if InRange(X, fLefts[i], fRights[i]) and InRange(Y, fTops[i], fBottoms[i])
     then
@@ -1238,6 +1253,7 @@ var
   i: Integer;
 begin
   result := fTags.Count;
+  CheckMetrics;
   Y := Max(Y, fSpacing + 1);
   for i := fTags.Count - 1 downto 0 do
   begin
@@ -1290,7 +1306,7 @@ begin
   inherited;
   Inc(Y, fScrollInfo.nPos);
   if IsKeyDown(VK_LBUTTON) and InRange(TTagIndex(fMouseDownClickInfo),
-    TAG_LOW, TAG_HIGH) and (ioAllowDragging in fTagInput.Options) then
+    TAG_LOW, TAG_HIGH) and (ioAllowDragging in fTagInput.Options) and (fTags.Count > 0) then
   begin
     fDragging := True;
     Screen.Cursor := crDrag;
@@ -1333,7 +1349,9 @@ begin
     fDragging := False;
     Screen.Cursor := crDefault;
     vSepIndex := GetSeparatorIndexAt(X, Y);
-    if not InRange(vSepIndex, TTagIndex(fMouseDownClickInfo),
+    // the tag could have been deleted while it was dragged
+    if (TTagIndex(fMouseDownClickInfo) < fTags.Count) and
+      not InRange(vSepIndex, TTagIndex(fMouseDownClickInfo),
       TTagIndex(fMouseDownClickInfo) + 1) then
     begin
       vOldPos := TTagIndex(fMouseDownClickInfo);
@@ -1380,6 +1398,12 @@ begin
         end;
     end;
   end;
+end;
+
+procedure TTisTagEditor.CheckMetrics;
+begin
+  if Length(fLefts) <> fTags.Count then
+    UpdateMetrics;
 end;
 
 procedure TTisTagEditor.UpdateMetrics;
