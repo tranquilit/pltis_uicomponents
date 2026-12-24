@@ -163,7 +163,7 @@ begin
   btnAdd.Enabled := Assigned(ActionsTreeView.Selected) and Assigned(ActionsTreeView.Selected.Data);
   btnRemove.Enabled := (vIndex > -1) and (vIndex <= ButtonsListView.Items.Count -1) and
     // if in runtime, disallow removing design-time buttons
-    IsDesignTime or (Assigned(vData) and (vData.Button.Name = ''));
+    IsDesignTime or (Assigned(vData) and Assigned(vData.Button) and (vData.Button.Name = ''));
   btnMoveUp.Enabled := (vIndex > 0) and (vIndex <= ButtonsListView.Items.Count -1);
   btnMoveDown.Enabled := (vIndex > -1) and (vIndex < ButtonsListView.Items.Count -1);
   btnAddDivider.Enabled := True;
@@ -312,10 +312,15 @@ begin
   ButtonsListView.ItemIndex := -1;     // try to make LCLQt behave
   ButtonsListView.ItemIndex := vIndex;
   {$ENDIF}
-  ButtonsListView.Selected := ButtonsListView.Items[vIndex];
+  // the last item could have been deleted
+  if vIndex >= ButtonsListView.Items.Count then
+    vIndex := ButtonsListView.Items.Count -1;
+  if vIndex >= 0 then
+    ButtonsListView.Selected := ButtonsListView.Items[vIndex];
   // show the command as available again in TreeView
-  if Assigned(vData) then
-    FindTreeViewNodeBy(vData.Action);
+  if not Assigned(vData) then
+    exit;
+  FindTreeViewNodeBy(vData.Action);
   if IsDesignTime then
   begin
     fDesigner.PropertyEditorHook.DeletePersistent(TPersistent(vData.Button));
@@ -458,6 +463,8 @@ begin
       if vAction = nil then
         Continue;
       vActions := vAction.ActionList as TActionList;
+      if vActions = nil then
+        Continue; // a standalone action
       vFound := False;
       for v2 := 0 to fTarget.Actions.Count -1 do
       begin
@@ -496,6 +503,8 @@ begin
   for v1 := 0 to fTarget.Actions.Count -1 do
   begin
     vActions := fTarget.Actions.Items[v1].List;
+    if vActions = nil then
+      Continue; // it was not assigned or it was destroyed
     for v2 := 0 to vActions.ActionCount -1 do
     begin
       vAction := vActions.Actions[v2] as TAction;
@@ -606,12 +615,16 @@ begin
     for v2 := 0 to ButtonsListView.Items.Count -1 do
     begin
       vListItem := ButtonsListView.Items[v2];
+      if vListItem.Data = nil then
+        Continue;
       vButton := TSharedData(vListItem.Data).Button;
-      if v2 = 0 then
+      if vButton = nil then
+        Continue;
+      if fTarget.ButtonCount = 0 then
         vButton.Left := 1
       else
       begin
-        vSibling := fTarget.Buttons[v2-1];
+        vSibling := fTarget.Buttons[fTarget.ButtonCount-1];
         vButton.SetBounds(
           vSibling.Left + vSibling.Width,
           vSibling.Top, vButton.Width, vButton.Height);

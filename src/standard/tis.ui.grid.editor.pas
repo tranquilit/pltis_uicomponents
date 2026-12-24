@@ -449,8 +449,8 @@ begin
   try
     c.Clear;
     s := Grid.MetaData;
-    c.Add(cbkText, s[1], Length(s)+1);
-    c.Add(cbkJson, s[1], Length(s));
+    c.AddText(cbkText, s);
+    c.AddText(cbkJson, s);
   finally
     c.Close;
   end;

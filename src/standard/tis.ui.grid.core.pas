@@ -82,6 +82,7 @@ type
     FCollapseAllImageIndex: TImageIndex;
     FCustomizeColumnsImageIndex: TImageIndex;
     FAdvancedCustomizeColumnsImageIndex: TImageIndex;
+    procedure SetImages(aValue: TCustomImageList);
   protected const
     DefaultImages = nil;
     DefaultShowChartImageIndex = -1;
@@ -104,7 +105,7 @@ type
   public
     constructor Create(aGrid: TTisGrid); reintroduce;
   published
-    property Images: TCustomImageList read FImages write FImages default DefaultImages;
+    property Images: TCustomImageList read FImages write SetImages default DefaultImages;
     property ShowChartImageIndex: TImageIndex read FShowChartImageIndex write FShowChartImageIndex default DefaultShowChartImageIndex;
     property FindTextImageIndex: TImageIndex read FFindTextImageIndex write FFindTextImageIndex default DefaultFindTextImageIndex;
     property FindNextImageIndex: TImageIndex read FFindNextImageIndex write FFindNextImageIndex default DefaultFindNextImageIndex;
@@ -177,6 +178,10 @@ type
     fColumn: Integer;
     fValueIsString: Boolean;
     fAbortAll: Boolean;
+    /// TRUE while EndEdit is running, as user events could call it again
+    fEnding: Boolean;
+    /// TRUE if CancelEdit was called, eg: when the grid has been reloaded during EndEdit
+    fCanceled: Boolean;
   protected
     /// it will initialize ControlClasses array using default values for each data type
     // - it is called once, in initialization section
@@ -637,7 +642,12 @@ type
     // - it cannot be NIL
     Value: PVariant;
     /// it points to original row data
+    // - it can be NIL, if the row does not exist (anymore) in Grid.Data
     Data: PDocVariantData;
+    /// position of the row in Grid.Data.Values[] + 1, or 0 if it is a child or a not initialized node
+    // - Value and Data are refreshed from it by TTisNodeAdapter.GetData, as the memory
+    // of Grid.Data.Values[] could be moved or released when Grid.Data was directly changed
+    RowIndex: Integer;
     /// node cache values
     Cache: TTisNodeCache;
   end;
@@ -650,11 +660,11 @@ type
     Grid: TTisGrid;
     procedure Init(aGrid: TTisGrid);
     /// return aNode Data pointer
-    // - use this method if you need a PTisNodeData local variable,
-    // as it will be a little faster then GetData
+    // - it does not refresh the row pointers: use GetData to read them
     function GetDataPointer(aNode: PVirtualNode): Pointer;
     /// return aNode Data pointer
     // - convenient way to access Data but without using a local variable
+    // - it ensures that Value and Data are valid pointers into Grid.Data, or NIL
     function GetData(aNode: PVirtualNode): PTisNodeData;
     /// return aNode Data as string
     // - convenient way to access Data but without using a local variable
@@ -829,6 +839,10 @@ type
     fReplaceDialog: TReplaceDialog;
     fColumnToFind: integer;
     fStartSearchNode: PVirtualNode;
+    /// incremented each time a node is released
+    // - user events could reload the grid: if it has changed after calling them, all local
+    // PVirtualNode variables should be considered as dangling pointers
+    fFreedNodes: Cardinal;
     fTextToFind: string;
     fData: TDocVariantData;
     fNodeOptions: TTisNodeOptions;
@@ -937,6 +951,8 @@ type
     procedure DoExit; override;
     function GetHeaderClass: TVTHeaderClass; override;
 
+    /// section name used by SaveSettingsToIni/LoadSettingsFromIni
+    function GetIniSection: string;
     function GetTreeOptions: TTisStringTreeOptions;
     procedure SetTreeOptions(const aValue: TTisStringTreeOptions);
 
@@ -1116,6 +1132,8 @@ type
     function AddRows(aData: PDocVariantData; aAllowDuplicates: Boolean = True; aCreateColumns: Boolean = True): TIntegerDynArray;
     /// delete a list of rows that match aRows
     // - it will not call OnBeforeDeleteRows event by design - use DeleteSelectedRows instead
+    // - it deletes just one row of the grid for each item in aRows: if there are identical rows,
+    // the selected ones will be deleted first
     procedure DeleteRows(aRows: PDocVariantData);
     /// delete selected rows
     // - if OnBeforeDeleteRows was not assigned, it will ask user to confirm
@@ -1555,9 +1573,11 @@ end;
 procedure TTisGridEditLink.EditKeyDown(aSender: TObject; var Key: Word; Shift: TShiftState);
 var
   vCanAdvance: Boolean;
+  vSelf: IVTEditLink;
 begin
   if fAbortAll then
     exit;
+  vSelf := self; // the grid could release this instance when the edition finishes
   vCanAdvance := True;
   case Key of
     VK_ESCAPE:
@@ -1672,7 +1692,7 @@ end;
 
 function TTisGridEditLink.BeginEdit: Boolean; stdcall;
 begin
-  result := not fAbortAll;
+  result := not fAbortAll and Assigned(fControl);
   if result then
   begin
     fControl.Internal.Show;
@@ -1683,8 +1703,10 @@ end;
 function TTisGridEditLink.CancelEdit: Boolean; stdcall;
 begin
   result := True;
+  fCanceled := True;
   DisableControlEvents;
-  fControl.Internal.Hide;
+  if Assigned(fControl) then
+    fControl.Internal.Hide;
 end;
 
 function TTisGridEditLink.EndEdit: Boolean; stdcall;
@@ -1693,22 +1715,31 @@ var
   vAborted: Boolean;
   vCur, vNew: Variant;
   vNode: PVirtualNode;
+  vSelf: IVTEditLink;
 begin
   result := True;
-  if fAbortAll then
+  // fEnding: some event is trying to finish the edition again
+  if fAbortAll or fEnding or not Assigned(fControl) then
   begin
     result := False;
     exit;
   end;
+  // user events could reload/clear the grid, which cancels the edition and releases
+  // its reference to this instance (and all nodes) before the end of this method
+  vSelf := self;
+  fEnding := True;
+  fCanceled := False;
   DisableControlEvents;
   try
     vCur := fGrid.fNodeAdapter.GetValueAsVariant(fNode, fColumn);
     vNew := fControl.GetValue;
     vCol := fGrid.FindColumnByIndex(fColumn);
+    if not Assigned(vCol) then
+      exit;
     vAborted := False;
     fGrid.DoEditValidated(fNode, vCol, vCur, vNew, vAborted);
-    if vAborted then
-      exit;
+    if vAborted or fCanceled then
+      exit; // if it was canceled, fNode might not exist anymore
     if fGrid.NodeOptions.MultiEdit then
       for vNode in fGrid.SelectedNodes do
         fGrid.fNodeAdapter.SetValue(vNode, vNew, fColumn, fValueIsString)
@@ -1716,14 +1747,19 @@ begin
       fGrid.fNodeAdapter.SetValue(fNode, vNew, fColumn, fValueIsString);
   finally
     FreeAndNil(fControl); // for do not perform any event from it
-    fGrid.InvalidateNode(fNode);
+    fEnding := False;
+    if not fCanceled then
+      fGrid.InvalidateNode(fNode);
     fGrid.SetFocusSafe;
   end;
 end;
 
 function TTisGridEditLink.GetBounds: TRect; stdcall;
 begin
-  result := fControl.Internal.BoundsRect;
+  if Assigned(fControl) then
+    result := fControl.Internal.BoundsRect
+  else
+    result := Rect(0, 0, 0, 0);
 end;
 
 function TTisGridEditLink.PrepareEdit(aTree: TBaseVirtualTree; aNode: PVirtualNode;
@@ -1741,7 +1777,15 @@ begin
   fColumn := aColumn;
   FreeAndNil(fControl);
   vCol := fGrid.FindColumnByIndex(fColumn);
-  fControl := NewControl(fNode, vCol);
+  if Assigned(vCol) then
+    fControl := NewControl(fNode, vCol);
+  // there is nothing to edit without a column or a control
+  if not Assigned(fControl) then
+  begin
+    result := False;
+    fAbortAll := True;
+    exit;
+  end;
   fControl.ReadOnly := vCol.ReadOnly;
   // it is allowed to edit:
   vCanEdit :=
@@ -1783,13 +1827,16 @@ end;
 
 procedure TTisGridEditLink.ProcessMessage(var aMessage: TLMessage); stdcall;
 begin
-  PostMessage(fControl.Internal.Handle, aMessage.Msg, aMessage.wParam, aMessage.lParam);
+  if Assigned(fControl) then
+    PostMessage(fControl.Internal.Handle, aMessage.Msg, aMessage.wParam, aMessage.lParam);
 end;
 
 procedure TTisGridEditLink.SetBounds(R: TRect); stdcall;
 var
   vDummy: Integer;
 begin
+  if not Assigned(fControl) then
+    exit;
   // Since we don't want to activate grid extensions in the tree (this would
   // influence how the selection is drawn)
   // we have to set the edit's width explicitly to the width of the column.
@@ -2236,7 +2283,8 @@ end;
 
 procedure TTisGridHeaderPopupMenu.OnMenuRestoreClick(aSender: TObject);
 begin
-  TTisGrid(PopupComponent).RestoreSettings;
+  if PopupComponent is TTisGrid then
+    TTisGrid(PopupComponent).RestoreSettings;
 end;
 
 procedure TTisGridHeaderPopupMenu.OnMenuRemoveCustomColumnClick(aSender: TObject);
@@ -2290,6 +2338,8 @@ begin
       vItem.Checked := not vItem.Checked;
       vGrid := PopupComponent as TTisGrid;
       vColumn := vGrid.FindColumnByIndex(vItem.Tag);
+      if not Assigned(vColumn) then
+        exit;
       vObj := _ObjFast([
         'field', vColumn.PropertyName,
         'value', StringToUtf8(vItem.Caption)
@@ -2346,6 +2396,8 @@ begin
       vItem.Checked := not vItem.Checked;
       vGrid := PopupComponent as TTisGrid;
       vColumn := vGrid.FindColumnByIndex(vItem.Tag);
+      if not Assigned(vColumn) then
+        exit;
       vValue := Dialogs.InputComboEx(
         rsGridFilterCustomExpression, rsGridFilterCustomExpressionCaption,
         vGrid.FilterOptions.GetMruFiltersAsArrayOfString(vColumn.PropertyName), True);
@@ -2377,6 +2429,8 @@ begin
       vItem.Checked := not vItem.Checked;
       vGrid := PopupComponent as TTisGrid;
       vColumn := vGrid.FindColumnByIndex(vItem.Tag);
+      if not Assigned(vColumn) then
+        exit;
       vGrid.FilterOptions.RemoveMruFilter(vColumn.PropertyName, StringToUtf8(vItem.Caption));
       OnMenuFilterClick(aSender); // should remove it from filters too
     end;
@@ -3107,13 +3161,29 @@ begin
 end;
 
 function TTisNodeAdapter.GetData(aNode: PVirtualNode): PTisNodeData;
+var
+  vIndex: Integer;
 begin
   result := GetDataPointer(aNode);
+  if (result = nil) or (result^.RowIndex <= 0) then
+    exit;
+  vIndex := result^.RowIndex - 1;
+  if vIndex < Grid.fData.Count then
+    result^.Data := _Safe(Grid.fData.Values[vIndex])
+  else
+    result^.Data := nil;
+  result^.Value := PVariant(result^.Data);
 end;
 
 function TTisNodeAdapter.GetDataAsString(aNode: PVirtualNode): string;
+var
+  vNodeData: PTisNodeData;
 begin
-  result := Utf8ToString(GetData(aNode)^.Data^.ToJson);
+  vNodeData := GetData(aNode);
+  if Assigned(vNodeData) and Assigned(vNodeData^.Data) then
+    result := Utf8ToString(vNodeData^.Data^.ToJson)
+  else
+    result := '';
 end;
 
 function TTisNodeAdapter.GetName(aNode: PVirtualNode): string;
@@ -3122,6 +3192,8 @@ var
 begin
   result := '';
   vNodeData := GetData(aNode);
+  if not Assigned(vNodeData) then
+    exit;
   if vNodeData^.IsChild then
   begin
     if Assigned(vNodeData^.Name) then
@@ -3129,7 +3201,7 @@ begin
     else
       result := aNode^.Index.ToString;
   end
-  else
+  else if Assigned(vNodeData^.Data) then
   begin
     if Length(vNodeData^.Data^.GetNames) = 1 then
       result := Utf8ToString(vNodeData^.Data^.Names[0])
@@ -3151,12 +3223,14 @@ var
 begin
   result := nil;
   vNodeData := GetData(aNode);
+  if not Assigned(vNodeData) then
+    exit;
   if vNodeData^.IsChild then
   begin
     // ignoring aColumn, if it is a child node
     result := vNodeData^.Value
   end
-  else
+  else if Assigned(vNodeData^.Data) then
   begin
     vCol := Grid.FindColumnByIndex(aColumn);
     if Assigned(vCol) then
@@ -3173,13 +3247,15 @@ var
 begin
   result := nil;
   vNodeData := GetData(aNode);
+  if not Assigned(vNodeData) then
+    exit;
   if vNodeData^.IsChild then
   begin
     // ignoring aColumn, if it is a child node
-    if not _Safe(vNodeData^.Value^, vData) then
+    if Assigned(vNodeData^.Value) and not _Safe(vNodeData^.Value^, vData) then
       result := vNodeData^.Value
   end
-  else
+  else if Assigned(vNodeData^.Data) then
   begin
     vCol := Grid.FindColumnByIndex(aColumn);
     if Assigned(vCol) and vNodeData^.Data^.GetAsPVariant(vCol.PropertyName, result) then
@@ -3222,18 +3298,25 @@ function TTisNodeAdapter.GetValueAsVariant(aNode: PVirtualNode;
 var
   vPVar: PVariant;
   vCol: TTisGridColumn;
+  vData: PDocVariantData;
 begin
   result := NULL;
   vPVar := Grid.fNodeAdapter.GetValue(aNode, aColumn);
   if not Assigned(vPVar) then
   begin
     vCol := Grid.FindColumnByIndex(aColumn);
+    if not Assigned(vCol) then
+      exit;
     // try to get the value
     if not Grid.DoCalcAttributes(aNode, vCol, result) then
     begin
       // if column data type is HTML, it will receiv the original row data by default
       if vCol.DataType = cdtHtml then
-        result := Variant(Grid.GetNodeAsPDocVariantData(aNode)^);
+      begin
+        vData := Grid.GetNodeAsPDocVariantData(aNode);
+        if Assigned(vData) then
+          result := Variant(vData^);
+      end;
     end;
   end
   else
@@ -3256,9 +3339,11 @@ begin
   else
     vValue := aValue;
   vNodeData := GetData(aNode);
+  if not Assigned(vNodeData) then
+    exit;
   if vNodeData^.IsChild then
   begin
-    if aColumn = CHILD_COLUMN_VALUE_INDEX then
+    if (aColumn = CHILD_COLUMN_VALUE_INDEX) and Assigned(vNodeData^.Value) then
       if VarIsNull(vValue) then
       begin
         if not vCol.Required then
@@ -3271,7 +3356,7 @@ begin
   begin
     vData := vNodeData^.Data;
     // checking if "object.name" exists, otherwise it could raise an exception
-    if Assigned(vData^.GetVarData(vCol.PropertyName)) then
+    if Assigned(vData) and Assigned(vData^.GetVarData(vCol.PropertyName)) then
     begin
       if VarIsNull(vValue) then
       begin
@@ -3313,7 +3398,10 @@ end;
 
 function TTisNodeAdapter.GetCache(aNode: PVirtualNode): PTisNodeCache;
 begin
-  result := @GetData(aNode)^.Cache;
+  if Assigned(aNode) then
+    result := @GetData(aNode)^.Cache
+  else
+    result := nil;
 end;
 
 { TTisGrid }
@@ -3364,8 +3452,6 @@ var
 begin
   if aValue <> '' then
   begin
-    DynArrayFakeLength(@vKeys, 1);
-    DynArrayFakeLength(@vParents, 1);
     StringDynArrayToRawUtf8DynArray(fKeyFieldsList, vKeys);
     StringDynArrayToRawUtf8DynArray(fParentKeyFieldsList, vParents);
     if high(vParents) > high(vKeys) then
@@ -3599,6 +3685,7 @@ var
   vNodesToSelect: TNodeArray;
   vNode, vNodeToFocus: PVirtualNode;
   vRow, vPreviousFocusedRow: PDocVariantData;
+  vFreedNodes: Cardinal;
 begin
   if aValue.IsVoid then
   begin
@@ -3611,6 +3698,7 @@ begin
     ClearSelection;
     vNode := nil;
     vNodeToFocus := nil;
+    vFreedNodes := fFreedNodes;
     BeginUpdate;
     try
       for vRow in aValue.Objects do
@@ -3624,6 +3712,8 @@ begin
           if (vPreviousFocusedRow <> nil) and vRow^.Equals(vPreviousFocusedRow^) then
             vNodeToFocus := vNode;
           Selected[vNode] := True;
+          if vFreedNodes <> fFreedNodes then
+            exit; // OnChange has reloaded the grid, so these nodes do not exist anymore
         end;
       end;
     finally
@@ -4036,17 +4126,26 @@ begin
   if not fData.IsVoid then
   begin
     _SetNodeDefaults(aNode);
-    vData := _Safe(fData.Values[aNode^.Index]);
     vNodeData := fNodeAdapter.GetDataPointer(aNode);
-    with vNodeData^ do
+    // a row keeps its own index when the node is initialized again, even if it was moved or sorted,
+    // and a child node was already defined by _CreateChild
+    if (vNodeData^.RowIndex = 0) and not vNodeData^.IsChild then
     begin
-      IsChild := aNode^.Parent <> RootNode;
-      Name := nil;
-      Value := PVariant(vData);
-      Data := vData;
+      vNodeData^.IsChild := aNode^.Parent <> RootNode;
+      vNodeData^.Name := nil;
+      if PtrInt(aNode^.Index) < fData.Count then
+      begin
+        vData := _Safe(fData.Values[aNode^.Index]);
+        if not vNodeData^.IsChild then
+          vNodeData^.RowIndex := aNode^.Index + 1;
+      end
+      else
+        vData := nil;
+      vNodeData^.Value := PVariant(vData);
+      vNodeData^.Data := vData;
     end;
-    _SetNodeDefaults(aNode);
-    if fNodeOptions.ShowChildren then
+    if fNodeOptions.ShowChildren and Assigned(fNodeAdapter.GetData(aNode)^.Data) and
+      not vNodeData^.IsChild and (aNode^.ChildCount = 0) then
       _CreateChildrenFor(aNode);
   end;
   inherited DoInitNode(aParentNode, aNode, aInitStates);
@@ -4054,11 +4153,19 @@ end;
 
 procedure TTisGrid.DoFreeNode(aNode: PVirtualNode);
 begin
-  with fNodeAdapter.GetData(aNode)^ do
+  {$push}{$Q-}{$R-}
+  inc(fFreedNodes);
+  {$pop}
+  // do not keep a reference to a released node
+  if aNode = fStartSearchNode then
+    fStartSearchNode := nil;
+  with PTisNodeData(fNodeAdapter.GetDataPointer(aNode))^ do
   begin
+    IsChild := False;
     Name := nil;
     Value := nil;
     Data := nil;
+    RowIndex := 0;
     Cache.Clear;
   end;
   inherited DoFreeNode(aNode);
@@ -4299,6 +4406,9 @@ begin
   inherited Notification(aComponent, aOperation);
   if (aOperation = opRemove) and (aComponent = fSelectedAndTotalLabel) then
     fSelectedAndTotalLabel := nil;
+  if (aOperation = opRemove) and Assigned(FPopupMenuImageOptions) and
+    (aComponent = FPopupMenuImageOptions.Images) then
+    FPopupMenuImageOptions.Images := nil;
 end;
 
 procedure TTisGrid.DoAutoAdjustLayout(const aMode: TLayoutAdjustmentPolicy;
@@ -4432,7 +4542,7 @@ begin
     _AddItem(rsGridCopy, ShortCut(Ord('C'), [ssCtrl]), @DoCopyToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopyToClipboardImageIndex);
   if pmoShowCopyCell in fPopupMenuOptions then
     _AddItem(rsGridCopyCell, ShortCut(Ord('C'), [ssCtrl,ssShift]), @DoCopyCellToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopyCellToClipboardImageIndex);
-  if pmoShowClearCell in fPopupMenuOptions then
+  if (pmoShowClearCell in fPopupMenuOptions) and (not (toReadOnly in TreeOptions.MiscOptions)) then
     _AddItem(rsGridClearCell, ShortCut(VK_DELETE, [ssCtrl,ssShift]), @DoClearCell, not fData.IsVoid, FPopupMenuImageOptions.ClearCellImageIndex);
   if (pmoShowCopySpecial in fPopupMenuOptions) and (not fNodeOptions.ShowChildren) then
     _AddItem(rsGridCopySpecial, ShortCut(Ord('S'), [ssCtrl,ssShift]), @DoCopySpecialToClipboard, not fData.IsVoid, FPopupMenuImageOptions.CopySpecialToClipboardImageIndex);
@@ -4559,11 +4669,13 @@ end;
 
 function TTisGrid.Add(aData: PDocVariantData): Integer;
 var
-  vNewData: TDocVariantData;
+  vNewData, vCopy: TDocVariantData;
   vObj, vTarget: PDocVariantData;
   vAborted: Boolean;
 begin
   result := -1;
+  if not Assigned(aData) then
+    exit;
   if Assigned(fOnInsert) then
   begin
     vAborted := False;
@@ -4571,6 +4683,9 @@ begin
     if vAborted then
       exit;
   end;
+
+  // use a local copy, as aData could point to some value inside fData, which will be reallocated
+  vCopy := aData^;
 
   if Assigned(fKeyFieldsList) then
   begin
@@ -4581,12 +4696,12 @@ begin
   else
     vTarget := @fData;
 
-  case aData^.Kind of
+  case vCopy.Kind of
     dvArray:
-      for vObj in aData^.Objects do
+      for vObj in vCopy.Objects do
         result := vTarget^.AddItem(variant(vObj^));
     dvObject:
-      result := vTarget^.AddItem(variant(aData^));
+      result := vTarget^.AddItem(variant(vCopy));
   end;
   if result > -1 then
   begin
@@ -4627,8 +4742,13 @@ var
   vNode: PVirtualNode;
 
   procedure _Focus(aColumnIndex: TColumnIndex; aNode: PVirtualNode);
+  var
+    vFreedNodes: Cardinal;
   begin
+    vFreedNodes := fFreedNodes;
     SelectNodes(aNode,aNode,False);
+    if vFreedNodes <> fFreedNodes then
+      exit; // OnChange has reloaded the grid, so aNode does not exist anymore
     FocusedNode := aNode;
     FocusedColumn := aColumnIndex;
     SetFocusSafe;
@@ -4788,9 +4908,9 @@ begin
   try
     vAdapter.Clear;
     vStr := ContentToUTF8(tstSelected, ';');
-    vAdapter.Add(cbkText, vStr[1], Length(vStr)+1);
+    vAdapter.AddText(cbkText, vStr);
     vStr := ContentToJson(tstSelected,False);
-    vAdapter.Add(cbkJson, vStr[1], Length(vStr));
+    vAdapter.AddText(cbkJson, vStr);
   finally
     vAdapter.Close;
   end;
@@ -4812,14 +4932,14 @@ begin
       S := '';
       for vPRow in SelectedRows.Objects do
         AddToCsv(VariantToUtf8(vPRow^[FocusedColumnObject.PropertyName]), S, CRLF);
-      if not vAdapter.Add(cbkText, S[1], Length(S)+1) then
+      if not vAdapter.AddText(cbkText, S) then
         ShowMessage('Unable to set text on Clipboard');
 
       if not fNodeAdapter.IsChild(FocusedNode) then
       begin
         SelectedRows.Reduce(FocusedColumnObject.PropertyName, False, vRow);
         vStr := vRow.ToJson;
-        if not vAdapter.Add(cbkJson, vStr[1], Length(vStr)) then
+        if not vAdapter.AddText(cbkJson, vStr) then
           ShowMessage('Unable to set JSon data on Clipboard');
       end;
     finally
@@ -4833,19 +4953,37 @@ var
   vNode: PVirtualNode;
   vAborted: Boolean;
   vNewValue: Variant;
+  vFreedNodes: Cardinal;
+
+  /// the value could be missing in the row or not be a simple one
+  function _CurrentValue(aNode: PVirtualNode): Variant;
+  var
+    vValue: PVariant;
+  begin
+    vValue := fNodeAdapter.GetValueAsSimple(aNode, FocusedColumn);
+    if Assigned(vValue) then
+      result := vValue^
+    else
+      result := NULL;
+  end;
+
 begin
   if Assigned(FocusedNode) then
   begin
-    if Assigned(FocusedColumnObject) and FocusedColumnObject.ReadOnly then
+    if (toReadOnly in TreeOptions.MiscOptions) or
+      not Assigned(FocusedColumnObject) or FocusedColumnObject.ReadOnly then
       exit;
     vNewValue := NULL;
+    vFreedNodes := fFreedNodes;
     if NodeOptions.MultiEdit then
       for vNode in SelectedNodes do
       begin
         vAborted := False;
         DoEditValidated(
           FocusedNode, FocusedColumnObject,
-          fNodeAdapter.GetValueAsSimple(vNode, FocusedColumn)^, vNewValue, vAborted);
+          _CurrentValue(vNode), vNewValue, vAborted);
+        if (vFreedNodes <> fFreedNodes) or not Assigned(FocusedColumnObject) then
+          exit; // the event has reloaded the grid, so vNode might not exist anymore
         if vAborted then
           Continue;
         fNodeAdapter.SetValue(vNode, vNewValue, FocusedColumn, VarIsStr(vNewValue));
@@ -4856,8 +4994,8 @@ begin
       vAborted := False;
       DoEditValidated(
         FocusedNode, FocusedColumnObject,
-        fNodeAdapter.GetValueAsSimple(vNode, FocusedColumn)^, vNewValue, vAborted);
-      if not vAborted then
+        _CurrentValue(FocusedNode), vNewValue, vAborted);
+      if not vAborted and (vFreedNodes = fFreedNodes) then
       begin
         fNodeAdapter.SetValue(FocusedNode, vNewValue, FocusedColumn, VarIsStr(vNewValue));
         InvalidateNode(FocusedNode);
@@ -4901,13 +5039,13 @@ begin
       begin
         vBuf := ContentToCsv(vParams.Selection,
           DefaultCsvSeparator, vParams.Columns.VisibleOnly, vParams.Columns.Translated);
-        vClipAdapter.Add(cbkText, vBuf[1], Length(vBuf)+1);
+        vClipAdapter.AddText(cbkText, vBuf);
       end;
       efoJson:
       begin
         vBuf := ContentToJson(vParams.Selection, vParams.Columns.VisibleOnly);
-        vClipAdapter.Add(cbkText, vBuf[1], Length(vBuf)+1);
-        vClipAdapter.Add(cbkJson, vBuf[1], Length(vBuf));
+        vClipAdapter.AddText(cbkText, vBuf);
+        vClipAdapter.AddText(cbkJson, vBuf);
       end;
     else
       raise ETisGrid.Create('Format not enabled to copy from it.');
@@ -5175,12 +5313,12 @@ procedure TTisGrid.DoChartTitle(aChart: TChart; aColumn: TTisGridColumn;
 var
   vTitle: string;
 begin
+  vTitle := '';
   if Assigned(OnDefaultChartTitle) then
   begin
-    vTitle := '';
     OnDefaultChartTitle(self, aChart, aColumn, aFlags, vTitle);
   end
-  else
+  else if Assigned(aColumn) then
     vTitle := 'Chart per ' + aColumn.Text;
   if Assigned(fOnChartTitle) then
     fOnChartTitle(self, aChart, aColumn, aFlags, vTitle);
@@ -5210,7 +5348,7 @@ procedure TTisGrid.DoChartFillSource(aChart: TChart; aSource: TListChartSource;
   begin
     result := 1;
     if Header.Columns.IsValidColumn(aFlags.ValueColumnIndex) and
-      aObj^.GetAsDouble(FindColumnByIndex(aFlags.ValueColumnIndex).PropertyName, vValue) then
+      Assigned(aObj) and aObj^.GetAsDouble(FindColumnByIndex(aFlags.ValueColumnIndex).PropertyName, vValue) then
       result := vValue;
   end;
 
@@ -5240,6 +5378,8 @@ var
 begin
   vLabels.InitFast;
   vColumn := FocusedColumnObject;
+  if not Assigned(vColumn) then
+    exit;
   for vNode in VisibleNodes do
   begin
     vObj := GetNodeAsPDocVariantData(vNode);
@@ -5390,10 +5530,12 @@ end;
 
 destructor TTisGrid.Destroy;
 begin
+  // the ancestor releases the edit link before canceling the edition, which would use it
+  CancelEditNode;
   fData.Clear;
   if Assigned(fFindDlg) then
     FreeAndNil(fFindDlg);
-  FPopupMenuImageOptions.Free;
+  FreeAndNil(FPopupMenuImageOptions); // it is tested by Notification
   fNodeOptions.Free;
   fChartOptions.Free;
   fFilterOptions.Free;
@@ -5449,7 +5591,9 @@ var
 begin
   vCache := fNodeAdapter.GetCache(aNode);
   if Assigned(vCache) then
-    result := vCache^.Height;
+    result := vCache^.Height
+  else
+    result := DefaultNodeHeight;
 end;
 
 procedure TTisGrid.LoadData(const NewGridData: PDocVariantdata);
@@ -5494,9 +5638,6 @@ procedure TTisGrid.LoadData(const NewGridData: PDocVariantdata);
     NodeCount: PtrInt;
     ParentIndex: Integer;
   begin
-    DynArrayFakeLength(@Keys, 1);
-    DynArrayFakeLength(@ParentKeys, 1);
-
     StringDynArrayToRawUtf8DynArray(fKeyFieldsList, Keys);
     StringDynArrayToRawUtf8DynArray(fParentKeyFieldsList, ParentKeys);
 
@@ -5574,6 +5715,10 @@ procedure TTisGrid.LoadData(const NewGridData: PDocVariantdata);
         if ParentNode = Node then
           Continue;
 
+        { Protect against records referencing each other. }
+        if HasAsParent(ParentNode, Node) then
+          Continue;
+
         MoveTo(Node, ParentNode, amAddChildLast, False);
       end;
     finally
@@ -5582,23 +5727,26 @@ procedure TTisGrid.LoadData(const NewGridData: PDocVariantdata);
   end;
 
 var
-  vFocusedRow, vTopRow, vSelectedRows: TDocVariantData;
+  vFocusedRow, vTopRow, vSelectedRows, vNewData: TDocVariantData;
+  vRow: PDocVariantData;
   vNodeArray: TNodeArray;
   vNode: PVirtualNode;
   vIsReadOnly: Boolean;
+  vFreedNodes: Cardinal;
 begin
   if (csLoading in ComponentState) then
     Exit;
 
   if (Assigned(NewGridData) and NewGridData^.IsVoid) then
   begin
-    if not fData.IsVoid then
-      InitData;
     vIsReadOnly := toReadOnly in TreeOptions.MiscOptions;
     TreeOptions.MiscOptions := TreeOptions.MiscOptions - [toReadOnly];
+    // nodes have references to fData, so they should be released first
     inherited Clear;
     if vIsReadOnly then
       TreeOptions.MiscOptions := TreeOptions.MiscOptions + [toReadOnly];
+    if not fData.IsVoid then
+      InitData;
   end
   else
   begin
@@ -5612,17 +5760,24 @@ begin
           FocusedRow^.Reduce(TRawUtf8DynArray(fKeyFieldsList), {aCaseSensitive=}True, vFocusedRow, True)
         else
           vFocusedRow.InitObject([]);
+        vRow := nil;
         if Assigned(TopNode) then
-          GetNodeAsPDocVariantData(TopNode)^.Reduce(TRawUtf8DynArray(fKeyFieldsList), {aCaseSensitive=}True, vTopRow)
+          vRow := GetNodeAsPDocVariantData(TopNode);
+        if Assigned(vRow) then
+          vRow^.Reduce(TRawUtf8DynArray(fKeyFieldsList), {aCaseSensitive=}True, vTopRow)
         else
           vTopRow.InitObject([]);
       end;
+      // use a local copy, as NewGridData could point to some value inside fData
       if Assigned(NewGridData) then
-        fData := NewGridData^;
+        vNewData := NewGridData^;
       vIsReadOnly := toReadOnly in TreeOptions.MiscOptions;
       TreeOptions.MiscOptions := TreeOptions.MiscOptions - [toReadOnly];
       try
+        // nodes have references to fData, so they should be released first
         inherited Clear;
+        if Assigned(NewGridData) then
+          fData := vNewData;
         // user changed the default (array) type
         if fData.Kind = dvObject then
           FillDataFromJsonObject(fData);
@@ -5651,7 +5806,10 @@ begin
         else
           SetLength(vNodeArray,0);
       finally
+        vFreedNodes := fFreedNodes;
         EndUpdate;
+        if vFreedNodes <> fFreedNodes then
+          vNodeArray := nil; // some event has reloaded the grid again
         for vNode in vNodeArray do
         begin
           TopNode := vNode;
@@ -5803,12 +5961,15 @@ end;
 function TTisGrid.CheckedRows: TDocVariantData;
 var
   vNode: PVirtualNode;
+  vRow: PDocVariantData;
 begin
   vNode := GetFirstChecked;
   result.InitArray([]);
   while vNode <> nil do
   begin
-    result.AddFrom(variant(GetNodeAsPDocVariantData(vNode)^));
+    vRow := GetNodeAsPDocVariantData(vNode);
+    if Assigned(vRow) then
+      result.AddFrom(variant(vRow^));
     vNode := GetNextChecked(vNode, csCheckedNormal, True);
   end;
 end;
@@ -5826,6 +5987,9 @@ begin
     if Length(vArray) > 0 then
     begin
       FocusedNode := vArray[0];
+      // OnFocusChanged could have reloaded the grid, so vArray[0] might not exist anymore
+      if FocusedNode <> vArray[0] then
+        exit;
       Selected[vArray[0]] := True;
       // this is slow when there are many rows
       if EnsureScrollIntoView then
@@ -5891,7 +6055,7 @@ begin
     begin
       // get the node parent that is not child type, to return the original PDocVariantData
       vNode := aNode^.Parent;
-      while not fNodeAdapter.IsChild(vNode) do
+      while fNodeAdapter.IsChild(vNode) do
         vNode := vNode^.Parent;
       result := fNodeAdapter.GetData(vNode)^.Data;
     end
@@ -5925,7 +6089,6 @@ begin
   SetLength(result, 0);
   if not Assigned(aData) or aData^.IsVoid then
     exit;
-  DynArrayFakeLength(@vArray, 1);
   vUseArray := aUseKeyFieldsList and (Length(fKeyFieldsList) > 0);
   if vUseArray then
     StringDynArrayToRawUtf8DynArray(fKeyFieldsList, vArray);
@@ -5959,10 +6122,10 @@ var
   vNode: TNodeArray;
 begin
   vNode := GetNodesBy(aData, aUseKeyFieldsList);
-  if vNode = nil then
-    result := nil
+  if (aRowPosition >= 0) and (aRowPosition < Length(vNode)) then
+    result := vNode[aRowPosition]
   else
-    result := vNode[aRowPosition];
+    result := nil;
 end;
 
 function TTisGrid.GetNodesBy(const aKey, aValue: RawUtf8): TNodeArray;
@@ -5988,7 +6151,12 @@ function TTisGrid.AddRows(aData: PDocVariantData; aAllowDuplicates: Boolean; aCr
 var
   newRowId, i: Integer;
   vObj: PDocVariantData;
+  vRows: TDocVariantData;
 begin
+  result := nil;
+  newRowId := -1;
+  if not Assigned(aData) then
+    exit;
   // don't add if already in grid...
   if aAllowDuplicates or
     ((Length(KeyFieldsList) = 0) and (Length(GetNodesBy(aData)) = 0)) or
@@ -5996,9 +6164,11 @@ begin
   begin
     if aData^.IsArray then
     begin
-      SetLength(Result,aData^.Count);
+      // use a local copy, as aData could be fData, which will be reallocated
+      vRows := aData^;
+      SetLength(Result,vRows.Count);
       i := 0;
-      for vObj in aData^.Objects do
+      for vObj in vRows.Objects do
       begin
         newRowId := Add(vObj);
         if newRowId >=0 then
@@ -6013,10 +6183,7 @@ begin
     begin
       newRowId := Add(aData);
       if newRowId>=0 then
-      begin
-        SetLength(Result,aData^.Count);
         Result := [newRowId];
-      end;
     end;
 
     if (newRowId >= 0) and aCreateColumns and (Header.Columns.Count = 0) then
@@ -6026,11 +6193,62 @@ end;
 
 procedure TTisGrid.DeleteRows(aRows: PDocVariantData);
 var
-  vNewData: TDocVariantData;
+  vNewData, vRows: TDocVariantData;
   vObj, vTarget: PDocVariantData;
-  v1: Integer;
+  vNode: PVirtualNode;
+  vSelected: array of Integer; // positions of the selected rows in fData
+  vDeleted: array of Boolean;  // rows of fData that should be deleted
+  v1, vCount: Integer;
+
+  /// mark the row for deletion, if it is equal to aRow and was not marked yet
+  function _Mark(aIndex: Integer; aRow: PDocVariantData): Boolean;
+  begin
+    result := (aIndex >= 0) and (aIndex < Length(vDeleted)) and not vDeleted[aIndex] and
+      _Safe(fData.Values[aIndex])^.Equals(aRow^);
+    if result then
+      vDeleted[aIndex] := True;
+  end;
+
+  function _MarkOne(aRow: PDocVariantData): Boolean;
+  var
+    v2: Integer;
+  begin
+    result := True;
+    // identical rows can only be distinguished by their positions, so try the selected ones first
+    for v2 := 0 to high(vSelected) do
+      if _Mark(vSelected[v2], aRow) then
+        exit;
+    for v2 := 0 to high(vDeleted) do
+      if _Mark(v2, aRow) then
+        exit;
+    result := False;
+  end;
+
 begin
-  if aRows = nil then
+  if (aRows = nil) or aRows^.IsVoid then
+    exit;
+  // use a local copy, as aRows could point to some value inside fData
+  vRows.InitCopy(Variant(aRows^), aRows^.Options);
+
+  vSelected := nil;
+  SetLength(vSelected, SelectedCount);
+  vCount := 0;
+  vNode := GetFirstSelected;
+  while (vNode <> nil) and (vCount < Length(vSelected)) do
+  begin
+    vSelected[vCount] := fNodeAdapter.GetData(vNode)^.RowIndex - 1; // -1 if it is not a row
+    inc(vCount);
+    vNode := GetNextSelected(vNode, True);
+  end;
+  SetLength(vSelected, vCount);
+
+  vDeleted := nil;
+  SetLength(vDeleted, fData.Count);
+  vCount := 0;
+  for vObj in vRows.Objects do
+    if _MarkOne(vObj) then
+      inc(vCount);
+  if vCount = 0 then
     exit;
 
   if Assigned(fKeyFieldsList) then
@@ -6041,21 +6259,16 @@ begin
   end
   else
     vTarget := @fData;
-
-  for vObj in aRows^.Objects do
-  begin
-    // remove from Data
-    for v1 := vTarget^.Count - 1 downto 0 do
-      if _Safe(vTarget^.Values[v1])^.Equals(vObj^) then
-        vTarget^.Delete(v1);
-    if vTarget = @fData then
-      LoadData
-    else
-      LoadData(@vNewData);
-    // go to the last (new) row, if user has deleted latest ones
-    if FocusedRow = nil then
-      FocusedRow := GetNodeAsPDocVariantData(GetLast);
-  end;
+  for v1 := high(vDeleted) downto 0 do
+    if vDeleted[v1] then
+      vTarget^.Delete(v1);
+  if vTarget = @fData then
+    LoadData
+  else
+    LoadData(@vNewData);
+  // go to the last (new) row, if user has deleted latest ones
+  if FocusedRow = nil then
+    FocusedRow := GetNodeAsPDocVariantData(GetLast);
 end;
 
 procedure TTisGrid.DeleteSelectedRows;
@@ -6312,6 +6525,14 @@ begin
     fSelectedAndTotalLabel.Caption := Format('Total : %d elements', [vTotal]);
 end;
 
+function TTisGrid.GetIniSection: string;
+begin
+  if Assigned(Owner) then
+    result := Owner.Name
+  else
+    result := ClassName; // the grid was created without an owner
+end;
+
 procedure TTisGrid.SaveSettingsToIni(const aFileName: TFileName);
 var
   vJson: RawUtf8;
@@ -6322,7 +6543,7 @@ begin
   vB64 := BinToBase64(Utf8ToString(vJson));
   vIni := TIniFile.Create(aFileName);
   try
-    vIni.WriteString(Owner.Name, Name, vB64);
+    vIni.WriteString(GetIniSection, Name, vB64);
   finally
     FreeAndNil(vIni);
   end;
@@ -6335,7 +6556,7 @@ var
 begin
   vIni := TIniFile.Create(aFileName);
   try
-    vB64 := vIni.ReadString(Owner.Name, Name, '');
+    vB64 := vIni.ReadString(GetIniSection, Name, '');
     if vB64 <> '' then
     begin
       SetSettings(_Json(Base64ToBin(StringToUtf8(vB64))));
@@ -6370,6 +6591,16 @@ begin
 end;
 
 { TTisGridPopupMenuOptions }
+
+procedure TTisGridPopupMenuOptions.SetImages(aValue: TCustomImageList);
+begin
+  if FImages = aValue then
+    exit;
+  FImages := aValue;
+  // the grid should be notified when the image list is destroyed - see TTisGrid.Notification
+  if Assigned(FImages) and Assigned(FGrid) then
+    FImages.FreeNotification(FGrid);
+end;
 
 constructor TTisGridPopupMenuOptions.Create(aGrid: TTisGrid);
 begin

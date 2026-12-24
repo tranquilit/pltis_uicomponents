@@ -520,6 +520,7 @@ type
     procedure GraphInvalidate(Sender: TObject); virtual;
     procedure GraphSelectionChanged(Sender: TObject); virtual;
     procedure GraphStructureChanged(Sender, Element: TObject; Operation: TOperation); virtual;
+    procedure Notification(AComponent: TComponent; Operation: TOperation); override;
     procedure DoSetBounds(ALeft, ATop, AWidth, AHeight: integer); override;
     procedure DoStartAutoLayout; virtual;
     procedure DoMinimizeCrossings; virtual;
@@ -2021,6 +2022,8 @@ begin
     if Operation=opRemove then begin
       if FNodeUnderMouse=Element then
         FNodeUnderMouse:=nil;
+      if FEdgeNearMouse=Element then
+        FEdgeNearMouse:=nil;
     end;
     //debugln(['TCustomLvlGraphControl.GraphStructureChanged ']);
     if lgoAutoLayout in FOptions then
@@ -2360,6 +2363,19 @@ begin
   if fNodePopupMenu=AValue then
     Exit;
   fNodePopupMenu:=AValue;
+  if fNodePopupMenu <> nil then
+    fNodePopupMenu.FreeNotification(Self);
+end;
+
+procedure TCustomLvlGraphControl.Notification(AComponent: TComponent;
+  Operation: TOperation);
+begin
+  inherited Notification(AComponent, Operation);
+  if Operation <> opRemove then Exit;
+  if AComponent = FImages then
+    Images := nil;
+  if AComponent = fNodePopupMenu then
+    NodePopupMenu := nil;
 end;
 
 procedure TCustomLvlGraphControl.SetNodeStyle(AValue: TTisLvlGraphNodeStyle);
