@@ -38,11 +38,11 @@ begin
     if Visible and Enabled then
     begin
       vControl := Parent;
-      if vControl.InheritsFrom(TFrame) then
+      if Assigned(vControl) and vControl.InheritsFrom(TFrame) then
         vControl.SetFocusSafe;
       while Assigned(vControl) and vControl.Enabled do
       begin
-        if vControl.InheritsFrom(TTabSheet) then
+        if vControl.InheritsFrom(TTabSheet) and (vControl.Parent is TPageControl) then
           TPageControl(vControl.Parent).ActivePage := TTabSheet(vControl);
         vControl := vControl.Parent;
       end;

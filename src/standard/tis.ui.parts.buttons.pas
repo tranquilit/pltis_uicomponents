@@ -324,6 +324,8 @@ var
   vButton: TButtonItem;
   vSpeedButton: TSpeedButton;
 begin
+  if csDestroying in fControl.ComponentState then
+    exit;
   vLeftCount := fControl.Left + fControl.Width + cSpace;
   for v1 := 0 to Count -1 do
   begin

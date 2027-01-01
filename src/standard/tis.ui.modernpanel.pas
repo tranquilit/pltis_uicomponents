@@ -240,7 +240,9 @@ end;
 constructor TTisModernButton.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
-  ControlStyle := ControlStyle + [csOpaque];
+  // MouseUp calls Click by itself: without removing csClickEvents, LCL would call it a second time
+  // - LCL does not call Click for the second click of a double click, so do not rely on it
+  ControlStyle := ControlStyle + [csOpaque] - [csClickEvents];
   Width := 75;
   Height := 25;
   FRadius := DefaultRadius;

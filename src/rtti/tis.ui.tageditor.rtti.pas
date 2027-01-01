@@ -112,13 +112,15 @@ end;
 procedure TTisTagEditorRtti.ComboBoxEditingDone(Sender: TObject);
 begin
   inherited ComboBoxEditingDone(Sender);
-  fLink.EditingDone;
+  if Assigned(fLink) then
+    fLink.EditingDone;
 end;
 
 procedure TTisTagEditorRtti.DeleteTag(aTagIndex: Integer);
 begin
   inherited DeleteTag(aTagIndex);
-  fLink.EditingDone;
+  if Assigned(fLink) then
+    fLink.EditingDone;
 end;
 
 procedure TTisTagEditorRtti.LinkLoadFromProperty(Sender: TObject);
